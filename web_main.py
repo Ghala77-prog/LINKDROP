@@ -5,6 +5,7 @@ import os
 import secrets
 import tempfile
 import threading
+import shutil
 import time
 from pathlib import Path
 from urllib.parse import quote
@@ -15,12 +16,18 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 TTL = 600
+MAX_ACTIVE_SESSIONS_PER_OWNER = 5
+MAX_PENDING_PER_SESSION = 5
+MAX_TOTAL_STORED_BYTES = 400 * 1024 * 1024
+MAX_ACTIVE_UPLOADS = 3
+BLOCKED_EXTENSIONS = {".exe", ".bat", ".cmd", ".com", ".scr", ".ps1", ".vbs", ".js", ".jar", ".msi", ".sh", ".app", ".hta", ".wsf", ".reg", ".dmg", ".pkg"}
 MAX_SIZE = 100 * 1024 * 1024
 TEMP = Path(tempfile.mkdtemp(prefix="linkdrop-web-"))
 sessions = {}
 pending = {}
 owners = {}
 lock = threading.RLock()
+upload_slots = threading.BoundedSemaphore(MAX_ACTIVE_UPLOADS)
 PUBLIC_BASE_URL = os.environ.get("LINKDROP_PUBLIC_URL", "").rstrip("/")
 
 
@@ -39,6 +46,37 @@ def cleanup():
             if item["created"] + TTL <= now or item["token"] not in sessions:
                 pending.pop(key, None)
                 Path(item["path"]).unlink(missing_ok=True)
+
+
+def cleanup_loop():
+    while True:
+        time.sleep(30)
+        try:
+            cleanup()
+        except Exception:
+            pass
+
+
+@app.on_event("startup")
+def start_cleanup():
+    threading.Thread(target=cleanup_loop, daemon=True).start()
+
+
+def ensure_session_capacity(owner):
+    with lock:
+        active = sum(1 for item in sessions.values() if item["owner"] == owner)
+        if active >= MAX_ACTIVE_SESSIONS_PER_OWNER:
+            raise HTTPException(429, "Too many active sessions. Stop an existing transfer.")
+
+
+def ensure_storage_capacity():
+    # Soft cap; concurrent uploads can exceed this temporarily.
+    with lock:
+        paths = {str(item["path"]) for item in sessions.values() if item["mode"] == "download"}
+        paths.update(str(item["path"]) for item in pending.values())
+    total = sum(Path(path).stat().st_size for path in paths if Path(path).is_file())
+    if total >= MAX_TOTAL_STORED_BYTES:
+        raise HTTPException(503, "Server temporarily at capacity")
 
 
 def owner_id(request: Request):
@@ -77,6 +115,8 @@ async def save_upload(file):
     name = Path((file.filename or "file").replace("\\", "/")).name
     if name in ("", ".", "..") or "\x00" in name:
         raise HTTPException(400, "Invalid filename")
+    if Path(name).suffix.lower() in BLOCKED_EXTENSIONS:
+        raise HTTPException(400, "File type not allowed")
     path = TEMP / secrets.token_hex(20)
     size = 0
     try:
@@ -121,7 +161,14 @@ def home(request: Request):
 async def share(request: Request, file: UploadFile = File(...)):
     check_origin(request)
     owner = owner_id(request)
-    name, path, size = await save_upload(file)
+    ensure_session_capacity(owner)
+    ensure_storage_capacity()
+    if not upload_slots.acquire(blocking=False):
+        raise HTTPException(429, "Too many uploads. Try again shortly")
+    try:
+        name, path, size = await save_upload(file)
+    finally:
+        upload_slots.release()
     token = secrets.token_urlsafe(32)
     with lock:
         sessions[token] = {"mode": "download", "owner": owner, "path": str(path), "name": name, "expires": time.time() + TTL}
@@ -151,6 +198,7 @@ def download(token: str):
 def receive(request: Request):
     check_origin(request)
     owner = owner_id(request)
+    ensure_session_capacity(owner)
     token = secrets.token_urlsafe(32)
     with lock:
         sessions[token] = {"mode": "upload", "owner": owner, "expires": time.time() + TTL}
@@ -168,7 +216,16 @@ def send_page(token: str):
 async def upload_from_phone(token: str, request: Request, file: UploadFile = File(...)):
     check_origin(request)
     get_session(token, "upload")
-    name, path, size = await save_upload(file)
+    with lock:
+        if sum(1 for item in pending.values() if item["token"] == token and item["status"] in ("waiting", "ready", "downloading")) >= MAX_PENDING_PER_SESSION:
+            raise HTTPException(429, "Too many incoming files")
+    ensure_storage_capacity()
+    if not upload_slots.acquire(blocking=False):
+        raise HTTPException(429, "Too many uploads. Try again shortly")
+    try:
+        name, path, size = await save_upload(file)
+    finally:
+        upload_slots.release()
     key = secrets.token_urlsafe(24)
     with lock:
         if token not in sessions or sessions[token]["expires"] <= time.time():
@@ -527,7 +584,7 @@ footer {
 </section>
 
 <footer>
-    Private temporary file transfer
+    Temporary file transfer · Avoid sensitive files
 </footer>
 
 </main>
@@ -650,8 +707,13 @@ async function decide(id, accept, button) {
         );
 
         if (data.status === 'ready') {
-            $('receiveStatus').textContent = 'Download started';
-            window.location.href = data.download_url;
+            const save = confirm('Save this file to your device?\n\nChoose OK to download or Cancel to skip.');
+            if (save) {
+                $('receiveStatus').textContent = 'Download started';
+                window.location.href = data.download_url;
+            } else {
+                $('receiveStatus').textContent = 'Download cancelled';
+            }
         }
         else if (data.status === 'cancelled')
             $('receiveStatus').textContent =
