@@ -1,73 +1,97 @@
-import sys
-
+"""LINKDROP Web: single-process, temporary browser-to-browser file transfer."""
 import base64
 import io
 import os
 import secrets
-import socket
 import tempfile
 import threading
 import time
 from pathlib import Path
 from urllib.parse import quote
-import tkinter as tk
-from tkinter import filedialog
 
 import qrcode
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-
-PORT = 8766
 TTL = 600
 MAX_SIZE = 100 * 1024 * 1024
-
-TEMP = Path(tempfile.mkdtemp(prefix="linkdrop-"))
+TEMP = Path(tempfile.mkdtemp(prefix="linkdrop-web-"))
 sessions = {}
 pending = {}
+owners = {}
 lock = threading.RLock()
+PUBLIC_BASE_URL = os.environ.get("LINKDROP_PUBLIC_URL", "").rstrip("/")
 
 
-def local_only(request):
-    if not request.client or request.client.host not in ("127.0.0.1", "::1"):
-        raise HTTPException(403, "Computer only")
+def cleanup():
+    now = time.time()
+    with lock:
+        for owner, expires in list(owners.items()):
+            if expires <= now:
+                owners.pop(owner, None)
+        for token, item in list(sessions.items()):
+            if item["expires"] <= now:
+                sessions.pop(token, None)
+                if item["mode"] == "download":
+                    Path(item["path"]).unlink(missing_ok=True)
+        for key, item in list(pending.items()):
+            if item["created"] + TTL <= now or item["token"] not in sessions:
+                pending.pop(key, None)
+                Path(item["path"]).unlink(missing_ok=True)
 
 
-def local_ip():
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        sock.connect(("192.0.2.1", 80))
-        return sock.getsockname()[0]
-    except OSError:
-        return "127.0.0.1"
-    finally:
-        sock.close()
+def owner_id(request: Request):
+    cleanup()
+    value = request.cookies.get("ld_owner", "")
+    with lock:
+        if not value or value not in owners:
+            raise HTTPException(401, "Open LINKDROP home page again")
+        owners[value] = time.time() + TTL * 2
+    return value
+
+
+def check_origin(request: Request):
+    # All mutations originate from the LINKDROP page, not another website.
+    origin = request.headers.get("origin")
+    if origin:
+        expected = PUBLIC_BASE_URL or str(request.base_url).rstrip("/")
+        if origin.rstrip("/") != expected:
+            raise HTTPException(403, "Origin not allowed")
+    elif request.headers.get("sec-fetch-site") == "cross-site":
+        raise HTTPException(403, "Cross-site request blocked")
+
+
+def public_url(request: Request, path: str):
+    return (PUBLIC_BASE_URL or str(request.base_url).rstrip("/")) + path
 
 
 def qr_image(url):
     image = qrcode.make(url)
     output = io.BytesIO()
     image.save(output, format="PNG")
-    return "data:image/png;base64," + base64.b64encode(
-        output.getvalue()
-    ).decode()
+    return "data:image/png;base64," + base64.b64encode(output.getvalue()).decode()
 
 
-def cleanup():
-    now = time.time()
-    with lock:
-        for token, item in list(sessions.items()):
-            if item["expires"] <= now:
-                sessions.pop(token, None)
-                if item["mode"] == "download":
-                    Path(item["path"]).unlink(missing_ok=True)
-
-        for key, item in list(pending.items()):
-            if item["created"] + TTL <= now:
-                pending.pop(key, None)
-                if item["status"] == "waiting":
-                    Path(item["path"]).unlink(missing_ok=True)
+async def save_upload(file):
+    name = Path((file.filename or "file").replace("\\", "/")).name
+    if name in ("", ".", "..") or "\x00" in name:
+        raise HTTPException(400, "Invalid filename")
+    path = TEMP / secrets.token_hex(20)
+    size = 0
+    try:
+        with path.open("xb") as output:
+            while chunk := await file.read(1024 * 1024):
+                size += len(chunk)
+                if size > MAX_SIZE:
+                    raise HTTPException(413, "Maximum size: 100 MB")
+                output.write(chunk)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    finally:
+        await file.close()
+    return name, path, size
 
 
 def get_session(token, mode):
@@ -79,92 +103,29 @@ def get_session(token, mode):
         return item.copy()
 
 
-async def save_upload(file):
-    name = Path(
-        (file.filename or "file").replace("\\", "/")
-    ).name
-
-    if name in ("", ".", "..") or "\x00" in name:
-        raise HTTPException(400, "Invalid filename")
-
-    path = TEMP / secrets.token_hex(20)
-    size = 0
-
-    try:
-        with path.open("wb") as output:
-            while chunk := await file.read(1024 * 1024):
-                size += len(chunk)
-                if size > MAX_SIZE:
-                    raise HTTPException(413, "Maximum size: 100 MB")
-                output.write(chunk)
-    except BaseException:
-        path.unlink(missing_ok=True)
-        raise
-    finally:
-        await file.close()
-
-    return name, path, size
-
-
-def save_as_dialog(filename):
-    if sys.platform == "darwin":
-        import subprocess
-
-        script = (
-            'on run argv\n'
-            'set chosenFile to choose file name with prompt '
-            '"Save received file" default name (item 1 of argv)\n'
-            'return POSIX path of chosenFile\n'
-            'end run'
-        )
-
-        result = subprocess.run(
-            ["osascript", "-e", script, filename],
-            capture_output=True,
-            text=True,
-        )
-
-        if result.returncode != 0:
-            if "User canceled" in result.stderr or "(-128)" in result.stderr:
-                return None
-            raise RuntimeError(result.stderr)
-
-        return result.stdout.strip()
-
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        root.attributes("-topmost", True)
-        return filedialog.asksaveasfilename(
-            parent=root,
-            title="Save received file",
-            initialfile=filename,
-            initialdir=str(Path.home() / "Downloads"),
-        )
-    finally:
-        root.destroy()
-
 @app.get("/", response_class=HTMLResponse)
 def home(request: Request):
-    local_only(request)
-    return DESKTOP
+    cleanup()
+    value = request.cookies.get("ld_owner")
+    with lock:
+        if not value or value not in owners:
+            value = secrets.token_urlsafe(32)
+        owners[value] = time.time() + TTL * 2
+    response = HTMLResponse(DESKTOP, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+    secure = (PUBLIC_BASE_URL.startswith("https://") or request.url.scheme == "https")
+    response.set_cookie("ld_owner", value, httponly=True, secure=secure, samesite="strict", max_age=TTL * 2, path="/")
+    return response
 
 
 @app.post("/api/share")
 async def share(request: Request, file: UploadFile = File(...)):
-    local_only(request)
+    check_origin(request)
+    owner = owner_id(request)
     name, path, size = await save_upload(file)
     token = secrets.token_urlsafe(32)
-
     with lock:
-        sessions[token] = {
-            "mode": "download",
-            "path": str(path),
-            "name": name,
-            "expires": time.time() + TTL,
-        }
-
-    url = f"http://{local_ip()}:{PORT}/download/{token}"
+        sessions[token] = {"mode": "download", "owner": owner, "path": str(path), "name": name, "expires": time.time() + TTL}
+    url = public_url(request, "/download/" + token)
     return {"token": token, "url": url, "qr": qr_image(url)}
 
 
@@ -172,7 +133,6 @@ async def share(request: Request, file: UploadFile = File(...)):
 def download(token: str):
     item = get_session(token, "download")
     path = Path(item["path"])
-
     if not path.is_file():
         raise HTTPException(404, "File unavailable")
 
@@ -181,139 +141,113 @@ def download(token: str):
             while chunk := source.read(1024 * 1024):
                 yield chunk
 
-    return StreamingResponse(
-        chunks(),
-        media_type="application/octet-stream",
-        headers={
-            "Content-Disposition":
-                "attachment; filename*=UTF-8''"
-                + quote(item["name"], safe=""),
-            "Cache-Control": "no-store",
-            "X-Content-Type-Options": "nosniff",
-        },
-    )
+    return StreamingResponse(chunks(), media_type="application/octet-stream", headers={
+        "Content-Disposition": "attachment; filename*=UTF-8''" + quote(item["name"], safe=""),
+        "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+    })
 
 
 @app.post("/api/receive")
 def receive(request: Request):
-    local_only(request)
+    check_origin(request)
+    owner = owner_id(request)
     token = secrets.token_urlsafe(32)
-
     with lock:
-        sessions[token] = {
-            "mode": "upload",
-            "expires": time.time() + TTL,
-        }
-
-    url = f"http://{local_ip()}:{PORT}/send/{token}"
+        sessions[token] = {"mode": "upload", "owner": owner, "expires": time.time() + TTL}
+    url = public_url(request, "/send/" + token)
     return {"token": token, "url": url, "qr": qr_image(url)}
 
 
 @app.get("/send/{token}", response_class=HTMLResponse)
 def send_page(token: str):
     get_session(token, "upload")
-    return PHONE.replace("__TOKEN__", token)
+    return HTMLResponse(PHONE.replace("__TOKEN__", token), headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
 
 @app.post("/api/send/{token}")
-async def upload_from_phone(token: str, file: UploadFile = File(...)):
+async def upload_from_phone(token: str, request: Request, file: UploadFile = File(...)):
+    check_origin(request)
     get_session(token, "upload")
     name, path, size = await save_upload(file)
     key = secrets.token_urlsafe(24)
-
     with lock:
-        try:
-            get_session(token, "upload")
-        except HTTPException:
+        if token not in sessions or sessions[token]["expires"] <= time.time():
             path.unlink(missing_ok=True)
-            raise
-
-        pending[key] = {
-            "token": token,
-            "name": name,
-            "path": str(path),
-            "size": size,
-            "created": time.time(),
-            "status": "waiting",
-        }
-
+            raise HTTPException(404, "Link expired")
+        pending[key] = {"token": token, "name": name, "path": str(path), "size": size,
+                        "created": time.time(), "status": "waiting"}
     return {"id": key}
 
 
 @app.get("/api/pending")
-def list_pending(request: Request):
-    local_only(request)
+def list_pending(request: Request, token: str = ""):
+    owner = owner_id(request)
     cleanup()
     with lock:
-        return [
-            {"id": key, "name": item["name"], "size": item["size"]}
-            for key, item in pending.items()
-            if item["status"] == "waiting"
-            and item["token"] in sessions
-        ]
+        return [{"id": key, "name": item["name"], "size": item["size"]}
+                for key, item in pending.items()
+                if item["status"] == "waiting" and item["token"] == token
+                and token in sessions and sessions[token]["owner"] == owner]
 
 
 @app.post("/api/approve/{key}")
 def approve(key: str, request: Request, accept: bool = True):
-    local_only(request)
+    check_origin(request)
+    owner = owner_id(request)
     cleanup()
-
     with lock:
         item = pending.get(key)
         if not item or item["status"] != "waiting":
             raise HTTPException(404, "Request expired")
-        if item["token"] not in sessions:
-            raise HTTPException(404, "Session expired")
-
+        session = sessions.get(item["token"])
+        if not session or session["owner"] != owner:
+            raise HTTPException(403, "Not your transfer")
         if not accept:
             Path(item["path"]).unlink(missing_ok=True)
             item["status"] = "rejected"
             return {"status": "rejected"}
+        item["status"] = "ready"
+        item["download_token"] = secrets.token_urlsafe(32)
+        return {"status": "ready", "download_url": "/api/received/" + item["download_token"]}
 
-        item["status"] = "choosing"
 
-    try:
-        destination = save_as_dialog(item["name"])
+@app.get("/api/received/{download_token}")
+def received_download(download_token: str, request: Request):
+    owner = owner_id(request)
+    cleanup()
+    with lock:
+        key = next((key for key, item in pending.items() if item.get("download_token") == download_token), None)
+        item = pending.get(key) if key else None
+        if not item or item["status"] != "ready":
+            raise HTTPException(404, "Download expired")
+        session = sessions.get(item["token"])
+        if not session or session["owner"] != owner:
+            raise HTTPException(403, "Not your transfer")
+        path, name = Path(item["path"]), item["name"]
+        if not path.is_file():
+            raise HTTPException(404, "File unavailable")
+        item["status"] = "downloading"
 
-        if not destination:
+    def chunks():
+        completed = False
+        try:
+            with path.open("rb") as source:
+                while chunk := source.read(1024 * 1024):
+                    yield chunk
+            completed = True
+        finally:
             with lock:
-                if key in pending:
-                    pending[key]["status"] = "waiting"
-            return {"status": "cancelled"}
+                current = pending.get(key)
+                if current and current["status"] == "downloading":
+                    current["status"] = "approved" if completed else "waiting"
+                    current.pop("download_token", None)
+                    if completed:
+                        path.unlink(missing_ok=True)
 
-        with lock:
-            if key not in pending:
-                raise HTTPException(404, "Request expired")
-
-            source = Path(item["path"])
-            if not source.exists():
-                raise HTTPException(404, "File unavailable")
-
-            # Move through a temporary file in the chosen folder.
-            target = Path(destination)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            staging = target.parent / (
-                ".linkdrop-" + secrets.token_hex(12) + ".tmp"
-            )
-
-            try:
-                with source.open("rb") as src, staging.open("xb") as dst:
-                    while chunk := src.read(1024 * 1024):
-                        dst.write(chunk)
-                os.replace(staging, target)
-            finally:
-                staging.unlink(missing_ok=True)
-
-            source.unlink(missing_ok=True)
-            item["status"] = "approved"
-
-        return {"status": "approved", "saved": str(target)}
-
-    except Exception:
-        with lock:
-            if key in pending and pending[key]["status"] == "choosing":
-                pending[key]["status"] = "waiting"
-        raise
+    return StreamingResponse(chunks(), media_type="application/octet-stream", headers={
+        "Content-Disposition": "attachment; filename*=UTF-8''" + quote(name, safe=""),
+        "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+    })
 
 
 @app.get("/api/status/{key}")
@@ -328,18 +262,19 @@ def status(key: str):
 
 @app.post("/api/stop")
 def stop(request: Request, token: str):
-    local_only(request)
+    check_origin(request)
+    owner = owner_id(request)
     with lock:
-        item = sessions.pop(token, None)
-
-        if item and item["mode"] == "download":
+        item = sessions.get(token)
+        if not item or item["owner"] != owner:
+            raise HTTPException(403, "Not your transfer")
+        sessions.pop(token)
+        if item["mode"] == "download":
             Path(item["path"]).unlink(missing_ok=True)
-
-        for key, p in list(pending.items()):
-            if p["token"] == token and p["status"] == "waiting":
-                Path(p["path"]).unlink(missing_ok=True)
+        for key, entry in list(pending.items()):
+            if entry["token"] == token:
+                Path(entry["path"]).unlink(missing_ok=True)
                 pending.pop(key, None)
-
     return {"ok": True}
 
 
@@ -592,7 +527,7 @@ footer {
 </section>
 
 <footer>
-    Local Wi-Fi transfer
+    Private temporary file transfer
 </footer>
 
 </main>
@@ -605,8 +540,8 @@ function checkNetworkNotice() {
     }
 
     const accepted = confirm(
-        'Files are transferred without encryption.\n' +
-        'Use a trusted private Wi-Fi network.\n\n' +
+        'Use LINKDROP only over an HTTPS connection when online.\n' +
+        'Anyone with a transfer link can access that transfer.\n\n' +
         'Continue?'
     );
 
@@ -706,7 +641,7 @@ async function stop(kind) {
 async function decide(id, accept, button) {
     button.disabled = true;
     $('receiveStatus').textContent =
-        accept ? 'Choose where to save…' : 'Rejecting…';
+        accept ? 'Preparing download…' : 'Rejecting…';
 
     try {
         const data = await post(
@@ -714,9 +649,10 @@ async function decide(id, accept, button) {
             '?accept='+accept
         );
 
-        if (data.status === 'approved')
-            $('receiveStatus').textContent =
-                'Saved: '+data.saved;
+        if (data.status === 'ready') {
+            $('receiveStatus').textContent = 'Download started';
+            window.location.href = data.download_url;
+        }
         else if (data.status === 'cancelled')
             $('receiveStatus').textContent =
                 'Save cancelled';
@@ -732,7 +668,8 @@ async function decide(id, accept, button) {
 
 async function poll() {
     try {
-        const r = await fetch('/api/pending');
+        if (!tokens.receive) return;
+        const r = await fetch('/api/pending?token='+encodeURIComponent(tokens.receive));
         if (!r.ok) return;
         const items = await r.json();
         const root = $('pending');
