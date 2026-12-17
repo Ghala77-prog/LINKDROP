@@ -19,7 +19,7 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
-PORT = 8765
+PORT = 8766
 TTL = 600
 MAX_SIZE = 100 * 1024 * 1024
 
