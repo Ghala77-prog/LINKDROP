@@ -1,3 +1,4 @@
+import sys
 import ctypes
 import threading
 import time
@@ -33,7 +34,8 @@ def wait_for_server():
 
 
 if __name__ == "__main__":
-    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+    if sys.platform == "win32":
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
         "LINKDROP.Desktop.1"
     )
 

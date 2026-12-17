@@ -1,3 +1,4 @@
+import sys
 
 import base64
 import io
@@ -106,6 +107,30 @@ async def save_upload(file):
 
 
 def save_as_dialog(filename):
+    if sys.platform == "darwin":
+        import subprocess
+
+        script = (
+            'on run argv\n'
+            'set chosenFile to choose file name with prompt '
+            '"Save received file" default name (item 1 of argv)\n'
+            'return POSIX path of chosenFile\n'
+            'end run'
+        )
+
+        result = subprocess.run(
+            ["osascript", "-e", script, filename],
+            capture_output=True,
+            text=True,
+        )
+
+        if result.returncode != 0:
+            if "User canceled" in result.stderr or "(-128)" in result.stderr:
+                return None
+            raise RuntimeError(result.stderr)
+
+        return result.stdout.strip()
+
     root = tk.Tk()
     root.withdraw()
     try:
@@ -118,7 +143,6 @@ def save_as_dialog(filename):
         )
     finally:
         root.destroy()
-
 
 @app.get("/", response_class=HTMLResponse)
 def home(request: Request):
