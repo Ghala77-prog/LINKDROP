@@ -749,6 +749,12 @@ async function poll() {
 poll();
 setInterval(poll,2000);
 </script>
+
+<footer style="text-align:center; padding:24px 12px; font-size:12px; color:#8A9C96;">
+  <div>LINKDROP © 2026</div>
+  <div style="margin-top:5px;">Engineered by Ghala Alharbi</div>
+</footer>
+
 </body>
 </html>
 """
@@ -869,6 +875,12 @@ async function send() {
     }
 }
 </script>
+
+<footer style="text-align:center; padding:24px 12px; font-size:12px; color:#8A9C96;">
+  <div>LINKDROP © 2026</div>
+  <div style="margin-top:5px;">Engineered by Ghala Alharbi</div>
+</footer>
+
 </body>
 </html>
 """
